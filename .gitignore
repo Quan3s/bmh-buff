@@ -1,0 +1,4 @@
+node_modules
+accounts.txt
+mails.jsonl
+.env

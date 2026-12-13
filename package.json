@@ -1,0 +1,9 @@
+{
+  "name": "bmh-buff",
+  "version": "1.0.0",
+  "description": "BMH Cloud invite buff - register + verify accounts with referral, optional proxy rotation",
+  "type": "module",
+  "main": "buff.mjs",
+  "scripts": { "buff": "node buff.mjs" },
+  "dependencies": { "puppeteer-core": "^23.5.0" }
+}
