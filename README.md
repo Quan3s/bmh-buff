@@ -43,6 +43,14 @@ HEADLESS=0 xvfb-run -a node buff.mjs --count 5 --ref LMEAKK665B --tor-rotate
 
 `HEADLESS=0` + Xvfb là bắt buộc để qua Cloudflare Turnstile ổn định. Tool dùng `rebrowser-puppeteer-core` (vá leak CDP) và tự click checkbox Turnstile khi widget hiện ra.
 
+### Chạy N account liên tục
+
+```bash
+./buff-loop.sh 100 accounts_100.txt
+# loop tự chạy từng batch cho tới khi đủ 100, dừng nếu kẹt 10 batch liền
+# log: /tmp/buff-loop.log
+```
+
 ## Options
 
 | Flag | Mặc định | Ý nghĩa |
