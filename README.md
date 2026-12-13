@@ -51,6 +51,19 @@ HEADLESS=0 xvfb-run -a node buff.mjs --count 5 --ref LMEAKK665B --tor-rotate
 # log: /tmp/buff-loop.log
 ```
 
+### Chạy đa luồng
+
+```bash
+./buff-multi.sh --count 100 --threads 4 --ref LMEAKK665B --out accounts_100.txt
+```
+
+- Mỗi lane là 1 process `buff.mjs` riêng: Tor SOCKS port riêng (mặc định 9051..9051+N-1), DataDirectory riêng, Chrome riêng, tự xoay exit mỗi account.
+- `--count` là **tổng** số account muốn có trong file OUT; orchestrator đếm file rồi chạy bù từng vòng.
+- Các lane cùng append vào 1 file (an toàn với `O_APPEND`), log gộp có prefix `[L1] [L2] ...`.
+- Tự kiểm tra mail hook trước mỗi vòng; hook chết thì dừng chờ.
+- Tuỳ chọn thêm: `--port-base 9061`, `--max-rounds 60`, `--stall-limit 5`, `--health http://127.0.0.1:8080/health`.
+
+
 ## Options
 
 | Flag | Mặc định | Ý nghĩa |

@@ -42,11 +42,14 @@ const RESTART_EVERY = Math.max(1, Number(arg('restart-every', 1)));
 const MAX_TRIES = Math.max(1, Number(arg('tries', 4)));
 const TOR_ROTATE = flag('tor-rotate');
 const TOR_PORT = Number(arg('tor-port', 9050));
+const TOR_DATA = arg('tor-data', `/tmp/bmh-tor-${TOR_PORT}`);
+const TOR_LOG = arg('tor-log', `/tmp/tor-${TOR_PORT}.log`);
+const TAG = arg('tag', '');
 const OTP_TIMEOUT = Number(arg('otp-timeout', 240000));
 const REG_TIMEOUT = Number(arg('reg-timeout', 60000));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = (...a) => console.log(new Date().toTimeString().slice(0, 8), ...a);
+const log = (...a) => console.log(new Date().toTimeString().slice(0, 8), TAG ? `[${TAG}]` : '', ...a);
 
 const proxies = PROXY_FILE && fs.existsSync(PROXY_FILE)
   ? fs.readFileSync(PROXY_FILE, 'utf8').split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
@@ -102,13 +105,35 @@ function readMails() {
     .filter(Boolean);
 }
 
+// Đọc tăng dần: nhiều worker cùng tail 1 file, mỗi worker giữ offset riêng.
+let mailPos = 0;
+function readNewMails() {
+  if (!fs.existsSync(MAIL_FILE)) return [];
+  const size = fs.statSync(MAIL_FILE).size;
+  if (mailPos === 0) mailPos = Math.max(0, size - 1_500_000); // lùi 1.5MB cho mail vừa tới
+  if (size < mailPos) mailPos = 0;
+  if (size === mailPos) return [];
+  const fd = fs.openSync(MAIL_FILE, 'r');
+  const buf = Buffer.alloc(size - mailPos);
+  let read = 0;
+  try { read = fs.readSync(fd, buf, 0, buf.length, mailPos); } finally { fs.closeSync(fd); }
+  const chunk = buf.subarray(0, read);
+  const cut = chunk.lastIndexOf(0x0a); // chỉ xử lý dòng đã trọn
+  if (cut < 0) return [];
+  const done = chunk.subarray(0, cut + 1);
+  mailPos += done.length;
+  return done.toString('utf8').split('\n').filter(Boolean)
+    .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    .filter(Boolean);
+}
+
 async function hookCode(email, timeoutMs) {
   const t0 = Date.now();
+  const needle = email.toLowerCase();
   while (Date.now() - t0 < timeoutMs) {
-    await sleep(3000);
-    const mails = readMails();
-    for (const m of mails.reverse()) {
-      if (!String(m.to || '').toLowerCase().includes(email.toLowerCase())) continue;
+    await sleep(2000);
+    for (const m of readNewMails()) {
+      if (!String(m.to || '').toLowerCase().includes(needle)) continue;
       const raw = String(m.raw || '');
       const mm = raw.match(/verification code is (\d{6})/i) || raw.match(/\b(\d{6})\b/);
       if (mm) return mm[1];
@@ -184,21 +209,54 @@ async function launch(proxy) {
   });
 }
 
-async function rotateTor() {
-  try { execFileSync('pkill', ['-x', 'tor']); } catch { /* không có tor đang chạy */ }
-  await sleep(1200);
-  const logFile = '/tmp/tor.log';
-  try { fs.writeFileSync(logFile, ''); } catch { /* ignore */ }
-  const fd = fs.openSync(logFile, 'a');
-  const p = spawn('tor', ['--SocksPort', String(TOR_PORT), '--ControlPort', '0'], {
-    detached: true, stdio: ['ignore', fd, fd],
+let torProc = null;
+
+function killOwnTor() {
+  if (torProc && torProc.pid) {
+    try { process.kill(torProc.pid, 'SIGTERM'); } catch { /* đã chết */ }
+  }
+}
+
+async function stopOwnTor() {
+  const p = torProc;
+  torProc = null;
+  if (!p || p.exitCode !== null) return;
+  await new Promise((resolve) => {
+    const t = setTimeout(resolve, 4000);
+    p.once('exit', () => { clearTimeout(t); resolve(); });
+    try { p.kill('SIGTERM'); } catch { clearTimeout(t); resolve(); }
   });
-  p.unref();
+}
+
+function killTorOnPort(port) {
+  // Chỉ dọn tor cũ chiếm đúng port này (worker trước bị kill cứng để lại orphan)
+  try { execFileSync('pkill', ['-f', `SocksPort ${port} `], { stdio: 'ignore' }); } catch { /* không có */ }
+}
+
+async function rotateTor() {
+  await stopOwnTor();
+  killTorOnPort(TOR_PORT);
+  await sleep(700);
+  try { fs.mkdirSync(TOR_DATA, { recursive: true }); } catch { /* ignore */ }
+  try { fs.writeFileSync(TOR_LOG, ''); } catch { /* ignore */ }
+  const fd = fs.openSync(TOR_LOG, 'a');
+  const p = spawn('tor', [
+    '--SocksPort', String(TOR_PORT),
+    '--ControlPort', '0',
+    '--DataDirectory', TOR_DATA,
+  ], { stdio: ['ignore', fd, fd] });
   fs.closeSync(fd);
+  torProc = p;
+  torProc.once('exit', () => { if (torProc === p) torProc = null; });
   for (let i = 0; i < 90; i++) {
     try {
-      if (fs.readFileSync(logFile, 'utf8').includes('Bootstrapped 100')) return;
+      if (fs.readFileSync(TOR_LOG, 'utf8').includes('Bootstrapped 100')) return;
     } catch { /* chưa có file */ }
+    if (p.exitCode !== null) {
+      let tail = '';
+      try { tail = fs.readFileSync(TOR_LOG, 'utf8').slice(-300); } catch { /* ignore */ }
+      throw new Error(`tor exit ${p.exitCode}: ${tail}`);
+    }
     await sleep(1000);
   }
   throw new Error('tor không bootstrap được');
@@ -370,6 +428,7 @@ try {
   }
 } finally {
   await closeBrowser();
+  killOwnTor();
 }
 const okCount = results.filter((r) => r && r.email).length;
 log(`Xong: ${okCount}/${COUNT} thành công -> ${path.resolve(OUT)}`);
