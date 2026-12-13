@@ -28,6 +28,8 @@ const PROXY_FILE = arg('proxy-file', '');
 const PROXY = arg('proxy', '');
 const DELAY_MS = Number(arg('delay', 3000));
 const RESTART_EVERY = Math.max(1, Number(arg('restart-every', 1)));
+const FORM_TIMEOUT = Number(arg('form-timeout', 45000));
+const WORKERS = Math.max(1, Number(arg('workers', process.env.WORKERS || 1)));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(new Date().toTimeString().slice(0, 8), ...a);
@@ -101,10 +103,10 @@ async function buffOne(index, proxy, browser) {
     const regUrl = `${SITE}/register?ref=${encodeURIComponent(REF)}`;
     await page.goto(regUrl, { waitUntil: 'domcontentloaded', timeout: 120000 });
     // Cloudflare có thể chậm -> chờ selector, thử lại 1 lần
-    await page.waitForSelector('input[name=email]', { timeout: 45000 }).catch(async () => {
+    await page.waitForSelector('input[name=email]', { timeout: FORM_TIMEOUT }).catch(async () => {
       log(`[${index}] chưa thấy form, tải lại...`);
       await page.goto(regUrl, { waitUntil: 'domcontentloaded', timeout: 120000 }).catch(() => {});
-      await page.waitForSelector('input[name=email]', { timeout: 60000 });
+      await page.waitForSelector('input[name=email]', { timeout: FORM_TIMEOUT });
     });
 
     await page.type('input[name=email]', email, { delay: 10 });
@@ -151,6 +153,12 @@ async function buffOne(index, proxy, browser) {
     }, signup.signup_id, code);
     if (!out.startsWith('201') && !out.startsWith('200')) throw new Error('verify: ' + out.slice(0, 200));
 
+    const me = await page.evaluate(async () => {
+      const r = await fetch('/api/me');
+      return r.ok ? await r.json() : { status: r.status };
+    }).catch(() => null);
+    log(`[${index}] me: ${JSON.stringify(me).slice(0, 400)}`);
+
     fs.appendFileSync(OUT, `${email}|${password}\n`);
     log(`[${index}] ✅ ${email}|${password} (proxy: ${proxy || 'direct'})`);
     return { email, password, proxy: proxy || null };
@@ -160,37 +168,50 @@ async function buffOne(index, proxy, browser) {
 }
 
 const results = [];
-let browser = null;
-let currentProxy = null;
-try {
-  for (let i = 1; i <= COUNT; i++) {
-    const proxy = proxies.length ? proxies[(i - 1) % proxies.length] : null;
-    // restart định kỳ: browser chạy lâu dễ bị Cloudflare kẹt challenge
-    if (browser && (i - 1) % RESTART_EVERY === 0) {
-      await browser.close().catch(() => {});
-      browser = null; currentProxy = null;
-    }
-    if (!browser || proxy !== currentProxy) {
-      if (browser) await browser.close().catch(() => {});
-      browser = await launch(proxy);
-      currentProxy = proxy;
-    }
-    try {
-      results.push(await buffOne(i, proxy, browser));
-    } catch (e) {
-      log(`[${i}] ❌ ${e.message}`);
-      results.push({ ok: false, error: e.message });
-      // browser có thể chết nếu proxy lỗi -> mở lại
-      if (/proxy|net::|Target closed|Session closed|Waiting for selector|không thấy response|chưa thấy form/i.test(e.message)) {
+let nextIndex = 1;
+let proxySeq = 0;
+
+/** Mỗi worker có browser riêng, lấy account kế tiếp từ hàng đợi chung. */
+async function worker(id) {
+  let browser = null;
+  let currentProxy = null;
+  let done = 0;
+  try {
+    while (true) {
+      const i = nextIndex++;
+      if (i > COUNT) break;
+      const proxy = proxies.length ? proxies[(proxySeq++) % proxies.length] : null;
+      // restart định kỳ: browser chạy lâu dễ bị Cloudflare kẹt challenge
+      if (browser && done > 0 && done % RESTART_EVERY === 0) {
         await browser.close().catch(() => {});
         browser = null; currentProxy = null;
       }
+      if (!browser || proxy !== currentProxy) {
+        if (browser) await browser.close().catch(() => {});
+        browser = await launch(proxy);
+        currentProxy = proxy;
+      }
+      try {
+        const r = await buffOne(i, proxy, browser);
+        results.push(r);
+        done++;
+      } catch (e) {
+        log(`[${i}] ❌ ${e.message}`);
+        results.push({ ok: false, error: e.message });
+        if (/proxy|net::|Target closed|Session closed|Waiting for selector|không thấy response|chưa thấy form/i.test(e.message)) {
+          await browser.close().catch(() => {});
+          browser = null; currentProxy = null;
+        }
+      }
+      if (i < COUNT) await sleep(DELAY_MS);
     }
-    if (i < COUNT) await sleep(DELAY_MS);
+  } finally {
+    if (browser) await browser.close().catch(() => {});
   }
-} finally {
-  if (browser) await browser.close().catch(() => {});
 }
+
+log(`Chạy ${COUNT} account, ${WORKERS} worker${WORKERS > 1 ? 's' : ''}${proxies.length ? `, ${proxies.length} proxy` : ''}`);
+await Promise.all(Array.from({ length: Math.min(WORKERS, COUNT) }, (_, k) => worker(k + 1)));
 const ok = results.filter((r) => r && r.email).length;
 log(`Xong: ${ok}/${COUNT} thành công -> ${path.resolve(OUT)}`);
 process.exit(ok === COUNT ? 0 : 1);
