@@ -50,10 +50,10 @@ function readMails() {
 
 async function waitCode(email, timeoutMs = 120000) {
   const t0 = Date.now();
-  const seenBefore = readMails().length;
   while (Date.now() - t0 < timeoutMs) {
     await sleep(3000);
-    const mails = readMails().slice(seenBefore);
+    // tìm theo địa chỉ (duy nhất) thay vì theo index -> tránh miss mail đến sớm
+    const mails = readMails();
     for (const m of mails.reverse()) {
       if (!String(m.to || '').includes(email)) continue;
       const mm = String(m.raw || '').match(/verification code is (\d{6})/i) || String(m.raw || '').match(/\b(\d{6})\b/);
@@ -85,6 +85,12 @@ async function buffOne(index, proxy, browser) {
   try {
     await page.setViewport({ width: 1280, height: 900 });
     let reg = null;
+    let regReq = null;
+    page.on('request', (req) => {
+      if (/\/api\/register$/.test(req.url())) {
+        try { regReq = JSON.parse(req.postData() || '{}'); } catch { /* ignore */ }
+      }
+    });
     page.on('response', async (res) => {
       if (/\/api\/register$/.test(res.url())) {
         try { reg = { status: res.status(), body: await res.text() }; } catch { /* ignore */ }
@@ -103,7 +109,14 @@ async function buffOne(index, proxy, browser) {
     await page.type('input[name=email]', email, { delay: 10 });
     await page.type('input[name=password]', password, { delay: 10 });
     const hasRef = await page.$('input[name=referral_code]');
-    if (hasRef) await page.type('input[name=referral_code]', REF, { delay: 10 });
+    if (hasRef) {
+      // trang có thể đã prefill ref từ ?ref= -> xoá trước khi nhập để tránh bị nối chuỗi
+      await page.click('input[name=referral_code]', { clickCount: 3 }).catch(() => {});
+      await page.keyboard.press('Backspace').catch(() => {});
+      await page.type('input[name=referral_code]', REF, { delay: 10 });
+      const refVal = await page.$eval('input[name=referral_code]', (el) => el.value).catch(() => '');
+      if (refVal !== REF) log(`[${index}] ⚠️ ref trong form = "${refVal}" (mong đợi "${REF}")`);
+    }
     await page.click('input[name=accept_terms]').catch(() => {});
 
     // chờ Turnstile token
@@ -123,6 +136,7 @@ async function buffOne(index, proxy, browser) {
     if (reg.status !== 202) throw new Error(`register ${reg.status}: ${reg.body.slice(0, 160)}`);
 
     const signup = JSON.parse(reg.body);
+    log(`[${index}] ref gửi lên: ${regReq?.referral_code || '(không có)'}`);
     log(`[${index}] ${email} - chờ OTP...`);
     const code = await waitCode(email);
     if (!code) throw new Error('OTP timeout');
