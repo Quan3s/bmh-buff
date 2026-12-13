@@ -27,6 +27,7 @@ const BROWSER_PATH = arg('browser', process.env.BROWSER_PATH || '/opt/pw-browser
 const PROXY_FILE = arg('proxy-file', '');
 const PROXY = arg('proxy', '');
 const DELAY_MS = Number(arg('delay', 3000));
+const RESTART_EVERY = Math.max(1, Number(arg('restart-every', 1)));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(new Date().toTimeString().slice(0, 8), ...a);
@@ -164,6 +165,11 @@ let currentProxy = null;
 try {
   for (let i = 1; i <= COUNT; i++) {
     const proxy = proxies.length ? proxies[(i - 1) % proxies.length] : null;
+    // restart định kỳ: browser chạy lâu dễ bị Cloudflare kẹt challenge
+    if (browser && (i - 1) % RESTART_EVERY === 0) {
+      await browser.close().catch(() => {});
+      browser = null; currentProxy = null;
+    }
     if (!browser || proxy !== currentProxy) {
       if (browser) await browser.close().catch(() => {});
       browser = await launch(proxy);
@@ -175,7 +181,7 @@ try {
       log(`[${i}] ❌ ${e.message}`);
       results.push({ ok: false, error: e.message });
       // browser có thể chết nếu proxy lỗi -> mở lại
-      if (/proxy|net::|Target closed|Session closed/i.test(e.message)) {
+      if (/proxy|net::|Target closed|Session closed|Waiting for selector|không thấy response|chưa thấy form/i.test(e.message)) {
         await browser.close().catch(() => {});
         browser = null; currentProxy = null;
       }

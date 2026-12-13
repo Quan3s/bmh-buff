@@ -2,3 +2,4 @@ node_modules
 accounts.txt
 mails.jsonl
 .env
+accounts_100.txt
