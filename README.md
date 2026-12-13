@@ -1,31 +1,47 @@
 # bmh-buff
 
-Tool buff invite cho **BMH Cloud** (`cloud.bmhien.xyz`): mỗi lượt tự đăng ký 1 account mới với referral code, đọc OTP qua mail hook, xác minh email, lưu account.
+Tool buff invite cho **BMH Cloud** (`cloud.bmhien.xyz`): mỗi lượt tự đăng ký 1 account mới với referral code, giải Turnstile, đọc OTP từ mail hook rồi xác minh email, lưu account.
 
 ## Kiến trúc nhận mail
 
 ```
 BMH Cloud --OTP--> hquaml.de5.net (MX Cloudflare Email Routing)
-                --> Cloudflare Email Worker (forward)
-                --> POST /hook  (mail-server.mjs trên VM)
+                --> Cloudflare Email Worker (worker.js)
+                --> POST $HOOK_URL
+                --> mail-server.mjs (mails.jsonl)
                 --> buff.mjs đọc file mails.jsonl
 ```
 
-- `mail-server.mjs`: HTTP + WebSocket server, nhận `{from,to,raw}` từ worker, lưu `mails.jsonl` và broadcast WS.
-- Worker Cloudflare cần 2 secret: `HOOK_URL=https://<public-domain>/hook`, `HOOK_SECRET=<chuỗi bí mật>`.
+- Worker `snowy-cloud-f577` có 2 secret: `HOOK_URL` (trỏ về tunnel đang chạy `/hook`) và `HOOK_SECRET` (khớp với `HOOK_SECRET` của mail-server).
+- Không có client/hook online thì worker bỏ thư — phải bật mail-server + tunnel trước khi buff.
+
+## Cài đặt
+
+```bash
+npm install
+# Chrome: tool tự tìm Chromium của Playwright (~/.cache/ms-playwright),
+# hoặc truyền --browser /đường/dẫn/chrome
+# Turnstile cần browser headful:
+sudo apt-get install -y xvfb
+# Xoay IP bằng Tor (khuyến nghị vì BMH rate-limit theo IP):
+sudo apt-get install -y tor
+```
 
 ## Chạy
 
 ```bash
-npm install
-# 1) mail hook server (cần port public, ví dụ 8080)
+# 1) mail hook server
 HOOK_SECRET=ctvmhook2026 node mail-server.mjs
 
-# 2) buff
-HEADLESS=0 xvfb-run -a node buff.mjs --count 5 --ref LMEAKK665B
+# 2) tunnel công khai (ví dụ cloudflared), rồi set HOOK_URL của Worker
+#    = https://<tunnel>/hook
+./cloudflared tunnel --url http://127.0.0.1:8080
+
+# 3) buff
+HEADLESS=0 xvfb-run -a node buff.mjs --count 5 --ref LMEAKK665B --tor-rotate
 ```
 
-`HEADLESS=0` + Xvfb là bắt buộc để qua Cloudflare Turnstile ổn định.
+`HEADLESS=0` + Xvfb là bắt buộc để qua Cloudflare Turnstile ổn định. Tool dùng `rebrowser-puppeteer-core` (vá leak CDP) và tự click checkbox Turnstile khi widget hiện ra.
 
 ## Options
 
@@ -33,20 +49,25 @@ HEADLESS=0 xvfb-run -a node buff.mjs --count 5 --ref LMEAKK665B
 |---|---|---|
 | `--count` | 1 | số account cần tạo |
 | `--ref` | `LMEAKK665B` | referral code |
-| `--domain` | `hquaml.de5.net` | domain nhận mail (phải có MX tới worker) |
-| `--mail-file` | `/app/vmos/mails.jsonl` | file mail hook ghi ra |
+| `--provider` | `hook` | `hook` (đọc mails.jsonl) hoặc `tempmail` |
+| `--domain` | `hquaml.de5.net` | domain nhận mail khi provider=hook |
+| `--mail-file` | `mails.jsonl` | file mail hook ghi ra |
 | `--out` | `accounts.txt` | file lưu `email|password` |
 | `--proxy` | | proxy cho browser (vd `socks5://ip:1080`) |
 | `--proxy-file` | | danh sách proxy, mỗi lượt dùng 1 con tiếp theo |
-| `--delay` | 3000 | nghỉ giữa các lượt (ms) |
-
-## Đổi IP mỗi lần buff
-
-Truyền `--proxy-file proxies.txt` (mỗi dòng 1 proxy). Tool sẽ mở lại browser với proxy tiếp theo cho mỗi lượt.
-
-> Proxy free chết liên tục và Cloudflare Turnstile có thể chặn proxy xấu. Nếu proxy fail, tool log lỗi và tiếp tục lượt sau.
+| `--tor-rotate` | off | đổi Tor exit + mở lại browser mỗi lượt (`socks5://127.0.0.1:9050`) |
+| `--tor-port` | `9050` | port SOCKS của Tor |
+| `--tries` | 4 | số lần thử lại mỗi account (Turnstile / register / OTP lỗi) |
+| `--otp-timeout` | 240000 | thời gian chờ OTP (ms) |
+| `--reg-timeout` | 60000 | thời gian chờ response `/api/register` (ms) |
+| `--delay` | 3000 | nghỉ giữa các account (ms) |
+| `--restart-every` | 1 | mở lại browser sau mỗi N account |
+| `--browser` | auto | đường dẫn Chrome/Chromium |
 
 ## Ghi chú
 
 - Account tạo ra được 3 welcome credits + referral cho chủ code.
-- Code xác minh hết hạn sau 10 phút; tool đọc mail ngay khi tới.
+- Code xác minh hết hạn sau 10 phút; tool đọc mail ngay khi tới (OTP thường về trong ~5–10 giây).
+- `--tor-rotate` restart Tor mỗi lượt; exit mới + browser mới để tránh rate-limit/Turnstile kẹt.
+- Nếu tunnel đổi URL, phải update secret `HOOK_URL` của Worker. Với run dài nên dùng tunnel có domain cố định (ngrok static domain / cloudflared named tunnel).
+- `--provider tempmail` cần `--tempmail-domain <domain có MX>` và domain đó không bị BMH chặn; mặc định để trống.

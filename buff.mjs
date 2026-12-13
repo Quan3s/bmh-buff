@@ -1,33 +1,49 @@
 #!/usr/bin/env node
 /**
  * BMH Cloud invite buff.
- * Mỗi lượt: đăng ký account mới (email @domain) với referral -> verify OTP đọc từ mail hook.
+ * Mỗi lượt: đăng ký account mới với referral -> verify OTP.
+ *
+ * Nhận OTP theo 2 kiểu:
+ *   --provider hook      đọc mail hook (mails.jsonl) như cũ
+ *   --provider tempmail  hộp thư tạm tempmail.plus (domain fexsend.com)
+ *
+ * Turnstile: tự click checkbox khi widget hiện ra (cần Chrome headful + xvfb).
+ * Browser: ưu tiên rebrowser-puppeteer-core (vá leak CDP), fallback puppeteer-core.
  *
  * Dùng:
- *   node buff.mjs --count 5 --ref LMEAKK665B
- *   node buff.mjs --count 5 --proxy-file proxies.txt
+ *   xvfb-run -a node buff.mjs --count 5 --ref LMEAKK665B
+ *   xvfb-run -a node buff.mjs --count 5 --ref LMEAKK665B --tor-rotate
+ *   xvfb-run -a node buff.mjs --count 5 --ref LMEAKK665B --proxy-file proxies.txt
  */
-import puppeteer from 'puppeteer-core';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
 
 const args = process.argv.slice(2);
 const arg = (name, def) => {
   const i = args.indexOf('--' + name);
   return i >= 0 && args[i + 1] !== undefined ? args[i + 1] : def;
 };
+const flag = (name) => args.includes('--' + name);
 
 const COUNT = Number(arg('count', 1));
 const REF = arg('ref', 'LMEAKK665B');
+const PROVIDER = arg('provider', process.env.MAIL_PROVIDER || 'hook'); // hook | tempmail
 const DOMAIN = arg('domain', 'hquaml.de5.net');
+const TEMPMAIL_DOMAIN = arg('tempmail-domain', process.env.TEMPMAIL_DOMAIN || '');
 const SITE = arg('site', 'https://cloud.bmhien.xyz');
-const MAIL_FILE = arg('mail-file', process.env.MAIL_FILE || '/app/vmos/mails.jsonl');
+const MAIL_FILE = arg('mail-file', process.env.MAIL_FILE || 'mails.jsonl');
 const OUT = arg('out', 'accounts.txt');
-const BROWSER_PATH = arg('browser', process.env.BROWSER_PATH || '/opt/pw-browsers/chrome/linux-158.0.8127.107/chrome-linux64/chrome');
+const BROWSER_PATH = arg('browser', process.env.BROWSER_PATH || '');
 const PROXY_FILE = arg('proxy-file', '');
 const PROXY = arg('proxy', '');
 const DELAY_MS = Number(arg('delay', 3000));
 const RESTART_EVERY = Math.max(1, Number(arg('restart-every', 1)));
+const MAX_TRIES = Math.max(1, Number(arg('tries', 4)));
+const TOR_ROTATE = flag('tor-rotate');
+const TOR_PORT = Number(arg('tor-port', 9050));
+const OTP_TIMEOUT = Number(arg('otp-timeout', 240000));
+const REG_TIMEOUT = Number(arg('reg-timeout', 60000));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(new Date().toTimeString().slice(0, 8), ...a);
@@ -42,6 +58,43 @@ function randomPassword() {
   return 'Bmh@' + pick(8) + 'A1';
 }
 
+function findBrowser() {
+  if (BROWSER_PATH && fs.existsSync(BROWSER_PATH)) return BROWSER_PATH;
+  const candidates = [];
+  const pwDir = path.join(process.env.HOME || '', '.cache/ms-playwright');
+  if (fs.existsSync(pwDir)) {
+    for (const d of fs.readdirSync(pwDir).filter((x) => x.startsWith('chromium-')).sort().reverse()) {
+      candidates.push(path.join(pwDir, d, 'chrome-linux64', 'chrome'));
+    }
+  }
+  candidates.push(
+    '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+    '/opt/google/chrome/chrome',
+  );
+  const hit = candidates.find((p) => fs.existsSync(p));
+  if (!hit) throw new Error('không tìm thấy Chrome, truyền --browser /đường/dẫn/chrome');
+  return hit;
+}
+
+async function loadPuppeteer() {
+  for (const name of ['rebrowser-puppeteer-core', 'puppeteer-core']) {
+    try {
+      const mod = await import(name);
+      const p = mod.default || mod;
+      if (p?.launch) return p;
+    } catch { /* thử package tiếp theo */ }
+  }
+  throw new Error('thiếu puppeteer-core: npm install');
+}
+
+const puppeteer = await loadPuppeteer();
+const CHROME = findBrowser();
+if (!['hook', 'tempmail'].includes(PROVIDER)) throw new Error(`provider không hợp lệ: ${PROVIDER}`);
+if (PROVIDER === 'tempmail' && !TEMPMAIL_DOMAIN) throw new Error('--provider tempmail cần --tempmail-domain <domain có MX>');
+log(`browser: ${CHROME}`);
+
+/* ---------------- mail ---------------- */
+
 function readMails() {
   if (!fs.existsSync(MAIL_FILE)) return [];
   return fs.readFileSync(MAIL_FILE, 'utf8').trim().split('\n').filter(Boolean)
@@ -49,148 +102,275 @@ function readMails() {
     .filter(Boolean);
 }
 
-async function waitCode(email, timeoutMs = 120000) {
+async function hookCode(email, timeoutMs) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
     await sleep(3000);
-    // tìm theo địa chỉ (duy nhất) thay vì theo index -> tránh miss mail đến sớm
     const mails = readMails();
     for (const m of mails.reverse()) {
-      if (!String(m.to || '').includes(email)) continue;
-      const mm = String(m.raw || '').match(/verification code is (\d{6})/i) || String(m.raw || '').match(/\b(\d{6})\b/);
+      if (!String(m.to || '').toLowerCase().includes(email.toLowerCase())) continue;
+      const raw = String(m.raw || '');
+      const mm = raw.match(/verification code is (\d{6})/i) || raw.match(/\b(\d{6})\b/);
       if (mm) return mm[1];
     }
   }
   return null;
 }
 
+const TM_BASE = 'https://tempmail.plus';
+const tmUrl = (email) => `${TM_BASE}/api/mails?email=${encodeURIComponent(email)}&limit=20`;
+
+function extractCode(obj) {
+  const strings = [];
+  const walk = (v, key = '') => {
+    if (typeof v === 'string') strings.push({ k: key, v });
+    else if (Array.isArray(v)) v.forEach((x) => walk(x, key));
+    else if (v && typeof v === 'object') for (const [k, val] of Object.entries(v)) walk(val, k);
+  };
+  walk(obj);
+  const blob = strings.map((s) => `${s.k}: ${s.v}`).join('\n');
+  const m1 = blob.match(/(?:code|código|mã|xác minh|verification)[^\d]{0,80}(\d{6})/i);
+  if (m1) return m1[1];
+  const skip = new Set([String(obj?.mail_id ?? ''), String(obj?.id ?? '')]);
+  for (const m of blob.matchAll(/\b(\d{6})\b/g)) if (!skip.has(m[1])) return m[1];
+  return null;
+}
+
+async function tempmailCode(email, timeoutMs) {
+  const t0 = Date.now();
+  const seen = new Set();
+  while (Date.now() - t0 < timeoutMs) {
+    try {
+      const list = await fetch(tmUrl(email), { cache: 'no-store' }).then((r) => r.json());
+      for (const m of list.mail_list || []) {
+        if (seen.has(m.mail_id)) continue;
+        seen.add(m.mail_id);
+        const det = await fetch(`${TM_BASE}/api/mails/${m.mail_id}?email=${encodeURIComponent(email)}`, { cache: 'no-store' })
+          .then((r) => r.json()).catch(() => null);
+        const code = extractCode(det || m);
+        if (code) {
+          log(`  mail: ${m.subject || m.mail_subject || '(no subject)'} -> code ${code}`);
+          return code;
+        }
+      }
+    } catch (e) {
+      log(`  poll mail lỗi: ${e.message}`);
+    }
+    await sleep(4000);
+  }
+  return null;
+}
+
+/* ---------------- browser ---------------- */
+
 async function launch(proxy) {
-  const args = ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-blink-features=AutomationControlled'];
-  if (proxy) args.push(`--proxy-server=${proxy}`);
+  const flags = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--lang=en-US',
+    '--window-size=1280,900',
+    '--disable-blink-features=AutomationControlled',
+    '--webrtc-ip-handling-policy=disable_non_proxied_udp',
+    '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+  ];
+  if (proxy) flags.push(`--proxy-server=${proxy}`);
   return puppeteer.launch({
-    executablePath: BROWSER_PATH,
-    headless: process.env.HEADLESS !== '0',
-    args,
+    executablePath: CHROME,
+    headless: process.env.HEADLESS === '1',
+    args: flags,
     ignoreDefaultArgs: ['--enable-automation'],
+    defaultViewport: { width: 1280, height: 900 },
   });
+}
+
+async function rotateTor() {
+  try { execFileSync('pkill', ['-x', 'tor']); } catch { /* không có tor đang chạy */ }
+  await sleep(1200);
+  const logFile = '/tmp/tor.log';
+  try { fs.writeFileSync(logFile, ''); } catch { /* ignore */ }
+  const fd = fs.openSync(logFile, 'a');
+  const p = spawn('tor', ['--SocksPort', String(TOR_PORT), '--ControlPort', '0'], {
+    detached: true, stdio: ['ignore', fd, fd],
+  });
+  p.unref();
+  fs.closeSync(fd);
+  for (let i = 0; i < 90; i++) {
+    try {
+      if (fs.readFileSync(logFile, 'utf8').includes('Bootstrapped 100')) return;
+    } catch { /* chưa có file */ }
+    await sleep(1000);
+  }
+  throw new Error('tor không bootstrap được');
+}
+
+async function solveTurnstile(page, index) {
+  const deadline = Date.now() + 150000;
+  let clicks = 0;
+  let lastClick = 0;
+  while (Date.now() < deadline) {
+    const st = await page.evaluate(() => {
+      const input = document.querySelector('input[name="cf-turnstile-response"]');
+      const r = document.querySelector('.turnstile-host')?.getBoundingClientRect();
+      const body = document.body.innerText || '';
+      return {
+        token: input?.value || '',
+        h: r ? r.height : 0, x: r?.x || 0, y: r?.y || 0,
+        failed: /Verification failed|Security check could not load/i.test(body),
+      };
+    }).catch(() => null);
+    if (st?.token) return st.token;
+    if (st?.failed) throw new Error('turnstile báo lỗi (verification failed)');
+    if (st && st.h > 20 && clicks < 5 && Date.now() - lastClick > 7000) {
+      const cx = st.x + 38;
+      const cy = st.y + st.h / 2;
+      await page.mouse.move(cx - 90 - Math.random() * 140, cy - 60 - Math.random() * 100, { steps: 8 }).catch(() => {});
+      await page.mouse.move(cx, cy, { steps: 10 }).catch(() => {});
+      await sleep(400 + Math.random() * 700);
+      await page.mouse.down().catch(() => {});
+      await sleep(70 + Math.random() * 80);
+      await page.mouse.up().catch(() => {});
+      clicks++;
+      lastClick = Date.now();
+      log(`[${index}] turnstile: click #${clicks}`);
+    }
+    await sleep(1000);
+  }
+  return '';
+}
+
+function clearField(page, selector) {
+  return page.evaluate((sel) => {
+    const el = document.querySelector(sel);
+    if (!el) return;
+    el.focus();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    setter?.call(el, '');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, selector);
 }
 
 async function buffOne(index, proxy, browser) {
   const local = 'bmh' + Math.random().toString(36).slice(2, 10);
-  const email = `${local}@${DOMAIN}`;
+  const email = `${local}@${PROVIDER === 'tempmail' ? TEMPMAIL_DOMAIN : DOMAIN}`;
   const password = randomPassword();
-
-  const context = browser.defaultBrowserContext();
-  await context.clearPermissionOverrides?.().catch(() => {});
   const page = await browser.newPage();
   try {
-    await page.setViewport({ width: 1280, height: 900 });
-    let reg = null;
     let regReq = null;
     page.on('request', (req) => {
-      if (/\/api\/register$/.test(req.url())) {
+      if (/\/api\/register$/.test(req.url()) && req.method() === 'POST') {
         try { regReq = JSON.parse(req.postData() || '{}'); } catch { /* ignore */ }
-      }
-    });
-    page.on('response', async (res) => {
-      if (/\/api\/register$/.test(res.url())) {
-        try { reg = { status: res.status(), body: await res.text() }; } catch { /* ignore */ }
       }
     });
 
     const regUrl = `${SITE}/register?ref=${encodeURIComponent(REF)}`;
-    await page.goto(regUrl, { waitUntil: 'domcontentloaded', timeout: 120000 });
-    // Cloudflare có thể chậm -> chờ selector, thử lại 1 lần
-    await page.waitForSelector('input[name=email]', { timeout: 45000 }).catch(async () => {
+    log(`[${index}] ${email} - mở form`);
+    await page.goto(regUrl, { waitUntil: 'domcontentloaded', timeout: 150000 });
+    await page.waitForSelector('input[name=email]', { timeout: 90000 }).catch(async () => {
       log(`[${index}] chưa thấy form, tải lại...`);
-      await page.goto(regUrl, { waitUntil: 'domcontentloaded', timeout: 120000 }).catch(() => {});
-      await page.waitForSelector('input[name=email]', { timeout: 60000 });
+      await page.goto(regUrl, { waitUntil: 'domcontentloaded', timeout: 150000 }).catch(() => {});
+      await page.waitForSelector('input[name=email]', { timeout: 90000 });
     });
 
-    await page.type('input[name=email]', email, { delay: 10 });
-    await page.type('input[name=password]', password, { delay: 10 });
-    const hasRef = await page.$('input[name=referral_code]');
-    if (hasRef) {
-      // trang có thể đã prefill ref từ ?ref= -> xoá trước khi nhập để tránh bị nối chuỗi
-      await page.click('input[name=referral_code]', { clickCount: 3 }).catch(() => {});
-      await page.keyboard.press('Backspace').catch(() => {});
-      await page.type('input[name=referral_code]', REF, { delay: 10 });
+    await page.type('input[name=email]', email, { delay: 35 });
+    await page.type('input[name=password]', password, { delay: 35 });
+    if (await page.$('input[name=referral_code]')) {
+      await clearField(page, 'input[name=referral_code]');
+      await page.type('input[name=referral_code]', REF, { delay: 25 });
       const refVal = await page.$eval('input[name=referral_code]', (el) => el.value).catch(() => '');
       if (refVal !== REF) log(`[${index}] ⚠️ ref trong form = "${refVal}" (mong đợi "${REF}")`);
     }
-    await page.click('input[name=accept_terms]').catch(() => {});
+    await page.evaluate(() => {
+      const c = document.querySelector('input[name=accept_terms]');
+      if (c && !c.checked) c.click();
+    });
 
-    // chờ Turnstile token
-    for (let i = 0; i < 60; i++) {
-      const token = await page.evaluate(() => document.querySelector('input[name="cf-turnstile-response"]')?.value || '').catch(() => '');
-      if (token) break;
-      await sleep(1000);
-    }
+    const token = await solveTurnstile(page, index);
+    if (!token) throw new Error('turnstile timeout (không có token)');
+    log(`[${index}] turnstile ok (${token.length} ký tự), submit`);
+
+    const regWait = page.waitForResponse(
+      (r) => /\/api\/register$/.test(r.url()) && r.request().method() === 'POST',
+      { timeout: REG_TIMEOUT },
+    ).catch(() => null);
     await page.evaluate(() => {
       const b = [...document.querySelectorAll('button')].find((x) => /create account/i.test((x.innerText || '').trim()));
       b?.click();
     });
+    const regRes = await regWait;
+    if (!regRes) throw new Error('không thấy response /api/register');
+    const regBody = await regRes.text().catch(() => '');
+    if (regRes.status() !== 202) throw new Error(`register ${regRes.status()}: ${regBody.slice(0, 160)}`);
 
-    const t0 = Date.now();
-    while (!reg && Date.now() - t0 < 40000) await sleep(500);
-    if (!reg) throw new Error('không thấy response /api/register');
-    if (reg.status !== 202) throw new Error(`register ${reg.status}: ${reg.body.slice(0, 160)}`);
-
-    const signup = JSON.parse(reg.body);
-    log(`[${index}] ref gửi lên: ${regReq?.referral_code || '(không có)'}`);
-    log(`[${index}] ${email} - chờ OTP...`);
-    const code = await waitCode(email);
+    const signup = JSON.parse(regBody);
+    log(`[${index}] ref gửi lên: ${regReq?.referral_code || '(không có)'} - chờ OTP...`);
+    const code = PROVIDER === 'hook' ? await hookCode(email, OTP_TIMEOUT) : await tempmailCode(email, OTP_TIMEOUT);
     if (!code) throw new Error('OTP timeout');
-    const out = await page.evaluate(async (signupId, code) => {
+
+    const out = await page.evaluate(async (signupId, otp) => {
       const r = await fetch('/api/register/verify', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ signup_id: signupId, code }),
+        body: JSON.stringify({ signup_id: signupId, code: otp, language: 'en', language_chosen: true }),
       });
       return r.status + ' ' + await r.text();
     }, signup.signup_id, code);
     if (!out.startsWith('201') && !out.startsWith('200')) throw new Error('verify: ' + out.slice(0, 200));
 
     fs.appendFileSync(OUT, `${email}|${password}\n`);
-    log(`[${index}] ✅ ${email}|${password} (proxy: ${proxy || 'direct'})`);
+    log(`[${index}] ✅ verified ${email} (proxy: ${proxy || 'direct'})`);
     return { email, password, proxy: proxy || null };
   } finally {
     await page.close().catch(() => {});
   }
 }
 
+/* ---------------- main ---------------- */
+
 const results = [];
 let browser = null;
 let currentProxy = null;
+let needFresh = true;
+
+async function closeBrowser() {
+  if (browser) await browser.close().catch(() => {});
+  browser = null;
+  currentProxy = null;
+}
+
 try {
   for (let i = 1; i <= COUNT; i++) {
-    const proxy = proxies.length ? proxies[(i - 1) % proxies.length] : null;
-    // restart định kỳ: browser chạy lâu dễ bị Cloudflare kẹt challenge
-    if (browser && (i - 1) % RESTART_EVERY === 0) {
-      await browser.close().catch(() => {});
-      browser = null; currentProxy = null;
-    }
-    if (!browser || proxy !== currentProxy) {
-      if (browser) await browser.close().catch(() => {});
-      browser = await launch(proxy);
-      currentProxy = proxy;
-    }
-    try {
-      results.push(await buffOne(i, proxy, browser));
-    } catch (e) {
-      log(`[${i}] ❌ ${e.message}`);
-      results.push({ ok: false, error: e.message });
-      // browser có thể chết nếu proxy lỗi -> mở lại
-      if (/proxy|net::|Target closed|Session closed|Waiting for selector|không thấy response|chưa thấy form/i.test(e.message)) {
-        await browser.close().catch(() => {});
-        browser = null; currentProxy = null;
+    const proxy = TOR_ROTATE ? `socks5://127.0.0.1:${TOR_PORT}` : (proxies.length ? proxies[(i - 1) % proxies.length] : null);
+    let ok = false;
+    for (let attempt = 1; attempt <= MAX_TRIES && !ok; attempt++) {
+      try {
+        if (needFresh || !browser || proxy !== currentProxy) {
+          await closeBrowser();
+          if (TOR_ROTATE) {
+            log(`[${i}] đổi Tor exit...`);
+            await rotateTor();
+          }
+          browser = await launch(proxy);
+          currentProxy = proxy;
+          needFresh = false;
+        }
+        results.push(await buffOne(i, proxy, browser));
+        ok = true;
+      } catch (e) {
+        log(`[${i}] ❌ try ${attempt}/${MAX_TRIES}: ${e.message}`);
+        // mọi lỗi đều thử lại với browser/exit mới
+        needFresh = true;
+        await closeBrowser();
+        if (attempt < MAX_TRIES) await sleep(1500 + Math.random() * 2500);
       }
     }
+    if (!ok) results.push({ ok: false });
+    if (i % RESTART_EVERY === 0) needFresh = true;
     if (i < COUNT) await sleep(DELAY_MS);
   }
 } finally {
-  if (browser) await browser.close().catch(() => {});
+  await closeBrowser();
 }
-const ok = results.filter((r) => r && r.email).length;
-log(`Xong: ${ok}/${COUNT} thành công -> ${path.resolve(OUT)}`);
-process.exit(ok === COUNT ? 0 : 1);
+const okCount = results.filter((r) => r && r.email).length;
+log(`Xong: ${okCount}/${COUNT} thành công -> ${path.resolve(OUT)}`);
+process.exit(okCount === COUNT ? 0 : 1);

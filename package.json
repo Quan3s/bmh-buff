@@ -1,9 +1,13 @@
 {
   "name": "bmh-buff",
-  "version": "1.0.0",
-  "description": "BMH Cloud invite buff - register + verify accounts with referral, optional proxy rotation",
+  "version": "2.0.0",
+  "description": "BMH Cloud invite buff - register + verify accounts with referral, Turnstile click, temp-mail OTP and proxy/Tor rotation",
   "type": "module",
   "main": "buff.mjs",
   "scripts": { "buff": "node buff.mjs" },
-  "dependencies": { "puppeteer-core": "^23.5.0" }
+  "dependencies": {
+    "puppeteer-core": "^23.5.0",
+    "rebrowser-puppeteer-core": "^25.16.0",
+    "ws": "^8.18.0"
+  }
 }

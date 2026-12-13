@@ -6,7 +6,7 @@ import { WebSocketServer } from 'ws';
 
 const PORT = Number(process.env.PORT || 8080);
 const SECRET = process.env.HOOK_SECRET || '';
-const OUT = process.env.MAIL_FILE || '/app/vmos/mails.jsonl';
+const OUT = process.env.MAIL_FILE || 'mails.jsonl';
 
 const wss = new WebSocketServer({ noServer: true });
 
