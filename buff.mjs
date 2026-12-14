@@ -28,9 +28,11 @@ const flag = (name) => args.includes('--' + name);
 
 const COUNT = Number(arg('count', 1));
 const REF = arg('ref', 'LMEAKK665B');
-const PROVIDER = arg('provider', process.env.MAIL_PROVIDER || 'hook'); // hook | tempmail
+const PROVIDER = arg('provider', process.env.MAIL_PROVIDER || 'ws'); // ws | hook | tempmail
 const DOMAIN = arg('domain', 'hquaml.de5.net');
 const TEMPMAIL_DOMAIN = arg('tempmail-domain', process.env.TEMPMAIL_DOMAIN || '');
+const WS_URL = arg('ws-url', process.env.WS_URL || 'wss://snowy-cloud-f577.qu4n5s.workers.dev/ws');
+const WS_KEY = arg('ws-key', process.env.WS_KEY || 'asynctas');
 const SITE = arg('site', 'https://cloud.bmhien.xyz');
 const MAIL_FILE = arg('mail-file', process.env.MAIL_FILE || 'mails.jsonl');
 const OUT = arg('out', 'accounts.txt');
@@ -92,7 +94,7 @@ async function loadPuppeteer() {
 
 const puppeteer = await loadPuppeteer();
 const CHROME = findBrowser();
-if (!['hook', 'tempmail'].includes(PROVIDER)) throw new Error(`provider không hợp lệ: ${PROVIDER}`);
+if (!['ws', 'hook', 'tempmail'].includes(PROVIDER)) throw new Error(`provider không hợp lệ: ${PROVIDER}`);
 if (PROVIDER === 'tempmail' && !TEMPMAIL_DOMAIN) throw new Error('--provider tempmail cần --tempmail-domain <domain có MX>');
 log(`browser: ${CHROME}`);
 
@@ -182,6 +184,63 @@ async function tempmailCode(email, timeoutMs) {
       log(`  poll mail lỗi: ${e.message}`);
     }
     await sleep(4000);
+  }
+  return null;
+}
+
+/* ---------------- mail qua WebSocket (Worker hub) ---------------- */
+
+const wsInbox = []; // mail nhận qua WebSocket, giữ tối đa 1000
+let wsConn = null;
+let wsPingTimer = null;
+
+function wsConnect() {
+  if (wsConn) return;
+  const WS = globalThis.WebSocket;
+  if (!WS) throw new Error('Node quá cũ: không có WebSocket toàn cục (cần Node >= 22)');
+  const url = `${WS_URL}${WS_URL.includes('?') ? '&' : '?'}key=${encodeURIComponent(WS_KEY)}`;
+  const s = new WS(url);
+  wsConn = s;
+  s.onopen = () => {
+    clearInterval(wsPingTimer);
+    wsPingTimer = setInterval(() => { try { s.send('ping'); } catch { /* ignore */ } }, 25000);
+  };
+  s.onmessage = (ev) => {
+    const data = typeof ev.data === 'string' ? ev.data : (ev.data?.toString?.() ?? '');
+    if (data === 'pong') return;
+    try {
+      const m = JSON.parse(data);
+      if (m && m.to) {
+        wsInbox.push(m);
+        if (wsInbox.length > 1000) wsInbox.splice(0, wsInbox.length - 1000);
+      }
+    } catch { /* bỏ mail hỏng */ }
+  };
+  const drop = () => {
+    if (wsConn !== s) return;
+    clearInterval(wsPingTimer);
+    wsConn = null;
+    setTimeout(wsConnect, 3000).unref?.();
+  };
+  s.onclose = drop;
+  s.onerror = () => { try { s.close(); } catch { /* ignore */ } drop(); };
+}
+
+async function wsCode(email, timeoutMs) {
+  wsConnect();
+  const needle = email.toLowerCase();
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    for (let i = 0; i < wsInbox.length; i++) {
+      const m = wsInbox[i];
+      if (!String(m.to || '').toLowerCase().includes(needle)) continue;
+      wsInbox.splice(0, i + 1); // bỏ các mail cũ hơn
+      const raw = String(m.raw || '');
+      const mm = raw.match(/verification code is (\d{6})/i) || raw.match(/\b(\d{6})\b/);
+      if (mm) return mm[1];
+      break;
+    }
+    await sleep(1000);
   }
   return null;
 }
@@ -312,6 +371,7 @@ async function buffOne(index, proxy, browser) {
   const local = 'bmh' + Math.random().toString(36).slice(2, 10);
   const email = `${local}@${PROVIDER === 'tempmail' ? TEMPMAIL_DOMAIN : DOMAIN}`;
   const password = randomPassword();
+  if (PROVIDER === 'ws') wsConnect(); // kết nối sớm để không miss OTP đầu tiên
   const page = await browser.newPage();
   try {
     let regReq = null;
@@ -362,7 +422,9 @@ async function buffOne(index, proxy, browser) {
 
     const signup = JSON.parse(regBody);
     log(`[${index}] ref gửi lên: ${regReq?.referral_code || '(không có)'} - chờ OTP...`);
-    const code = PROVIDER === 'hook' ? await hookCode(email, OTP_TIMEOUT) : await tempmailCode(email, OTP_TIMEOUT);
+    const code = PROVIDER === 'ws'
+      ? await wsCode(email, OTP_TIMEOUT)
+      : PROVIDER === 'hook' ? await hookCode(email, OTP_TIMEOUT) : await tempmailCode(email, OTP_TIMEOUT);
     if (!code) throw new Error('OTP timeout');
 
     const out = await page.evaluate(async (signupId, otp) => {
@@ -429,6 +491,7 @@ try {
 } finally {
   await closeBrowser();
   killOwnTor();
+  try { wsConn?.close(); } catch { /* ignore */ }
 }
 const okCount = results.filter((r) => r && r.email).length;
 log(`Xong: ${okCount}/${COUNT} thành công -> ${path.resolve(OUT)}`);

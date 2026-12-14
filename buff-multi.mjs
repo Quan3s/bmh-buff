@@ -32,9 +32,11 @@ const COUNT = Math.max(1, Number(arg('count', 40)));
 const THREADS = Math.max(1, Number(arg('threads', 4)));
 const REF = arg('ref', 'LMEAKK665B');
 const OUT = arg('out', 'accounts.txt');
-const PROVIDER = arg('provider', 'hook');
+const PROVIDER = arg('provider', 'ws');
 const DOMAIN = arg('domain', 'hquaml.de5.net');
 const MAIL_FILE = arg('mail-file', process.env.MAIL_FILE || 'mails.jsonl');
+const WS_URL = arg('ws-url', process.env.WS_URL || 'wss://snowy-cloud-f577.qu4n5s.workers.dev/ws');
+const WS_KEY = arg('ws-key', process.env.WS_KEY || 'asynctas');
 const PORT_BASE = Number(arg('port-base', 9051));
 const OTP_TIMEOUT = arg('otp-timeout', '180000');
 const TRIES = arg('tries', '4');
@@ -109,6 +111,8 @@ function runLane(index, quota) {
     '--provider', PROVIDER,
     '--domain', DOMAIN,
     '--mail-file', MAIL_FILE,
+    '--ws-url', WS_URL,
+    '--ws-key', WS_KEY,
     '--out', OUT,
     '--tor-rotate',
     '--tor-port', String(port),
@@ -144,7 +148,7 @@ try {
 // Dọn tor mồ côi của run đa luồng trước (DataDirectory /tmp/bmh-tor-*)
 try { execFileSync('pkill', ['-f', 'bmh-tor-'], { stdio: 'ignore' }); } catch { /* không có */ }
 
-if (!(await healthOk())) {
+if (!(await healthOk()) && PROVIDER === 'hook') {
   console.error(`mail hook không trả lời: ${HEALTH} — bật mail-server + tunnel trước đã`);
   process.exit(2);
 }
@@ -168,7 +172,7 @@ while (true) {
     log(`kẹt ${stall} vòng liền, dừng ở ${have}/${COUNT} — kiểm tra hook/tor/tunnel`);
     break;
   }
-  if (!(await healthOk())) {
+  if (PROVIDER === 'hook' && !(await healthOk())) {
     log('mail hook không ok, chờ 20s...');
     await sleep(20000);
     continue;
